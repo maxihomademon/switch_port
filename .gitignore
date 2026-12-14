@@ -1,0 +1,17 @@
+.env
+__pycache__/
+data/
+.pytest_cache/
+*.db
+.venv
+.env.*
+*.db-*
+*.sqlite*
+settings.json
+*.hosts
+known_hosts
+*.pem
+*.key
+*.zip
+*.tar.gz
+SHA256SUMS
