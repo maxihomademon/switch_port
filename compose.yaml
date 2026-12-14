@@ -14,7 +14,12 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    env_file:
+      - path: "${PORTLINE_ENV_FILE:-.env}"
+        required: false
     environment:
+      PORTLINE_MODE: "${PORTLINE_MODE:-live}"
+      PANEL_DATA: /data
       SECURE_COOKIE: "${SECURE_COOKIE:-0}"
     logging:
       options:

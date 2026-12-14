@@ -15,3 +15,5 @@ known_hosts
 *.zip
 *.tar.gz
 SHA256SUMS
+
+!.env.example

@@ -13,7 +13,7 @@ class PanelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        with patch.dict(os.environ, {"PANEL_DATA": cls.tmp.name}):
+        with patch.dict(os.environ, {"PORTLINE_MODE": "demo"}), patch("settings.DATA", Path(cls.tmp.name)):
             import app
         cls.a = app
         assert app.sandbox and app.db.parent == Path(cls.tmp.name)

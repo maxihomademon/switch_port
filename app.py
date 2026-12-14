@@ -19,9 +19,9 @@ import settings
 import sshdriver
 from switchparse import normalize_mac
 
-CYCLE = 90
-STALE = 240
 cfg = settings.load()
+CYCLE = settings.CYCLE
+STALE = settings.STALE
 sandbox = cfg is None
 if sandbox:
     devices, samples = demo.sample()
@@ -183,7 +183,7 @@ def block_reason(d, snap, p):
     if p["mode"] != "access" or not p["explicit_access"]:
         return "Изменения доступны только на явно настроенном порту Access вне агрегации."
     if p["id"] not in d["writable"]:
-        return "Для этого порта включён режим чтения. Доступ настраивается в мастере Docker."
+        return "Для этого порта включён режим чтения. Доступ настраивается в файле .env."
     if not all(snap.get(f + "_ok") for f in ("config","mac","vlan","lldp","status")):
         return "Не все данные коммутатора удалось проверить."
     if p["vlan"] not in settings.TARGETS | {1} or p["vlan"] not in snap["vlans"]:
