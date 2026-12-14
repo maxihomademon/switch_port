@@ -45,8 +45,9 @@ class ConfigTests(unittest.TestCase):
         line = f"{key.get_name()} {key.get_base64()}"
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,self.env,clear=True), \
              patch.multiple(settings, DATA=Path(tmp), CYCLE=90, STALE=240, LABELS={}, TARGETS=set()):
-            with self.assertRaisesRegex(ValueError, "SSH"):
-                settings.load()
+            missing = settings.load()["devices"][0]
+            self.assertIn("SSH", missing["setup_error"])
+            self.assertNotIn("known_hosts", missing)
             os.environ["SW01_HOST_KEY"] = line
             os.environ["SW01_PORT"] = "2222"
             cfg = settings.load()
@@ -55,8 +56,9 @@ class ConfigTests(unittest.TestCase):
             del os.environ["SW01_HOST_KEY"]
             self.assertTrue(settings.load())
             os.environ["SW01_PORT"]="22"
-            with self.assertRaisesRegex(ValueError,"SSH"):
-                settings.load()
+            changed = settings.load()["devices"][0]
+            self.assertIn("SSH", changed["setup_error"])
+            self.assertNotIn("known_hosts", changed)
             os.environ["PORTLINE_MODE"]="demo"
             self.assertIsNone(settings.load())
 

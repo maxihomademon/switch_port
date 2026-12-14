@@ -134,6 +134,56 @@ def trusted_line(d, value):
         raise ValueError(d["id"].upper()+"_HOST_KEY: нужен проверенный публичный ключ в формате 'алгоритм base64'.") from None
 
 
+class EnrollmentError(Exception):
+    """A safe, per-device message. Never put driver output or credentials here."""
+
+
+def key_file(d):
+    return DATA / (d["id"] + ".hosts")
+
+
+def cached_key(d):
+    path = key_file(d)
+    return path.read_text().strip() if path.exists() else ""
+
+
+def prepare_key(d, enroll):
+    """Only enable polling after a key has been explicitly trusted for this endpoint."""
+    path = key_file(d)
+    target = host_target(d)
+    pending = path.with_suffix(".pending")
+    stamp = f'{target} {d["vendor"]} {int(d["legacy"])}\n'
+    public_key = d.pop("public_key")
+    try:
+        if public_key:
+            line = trusted_line(d, public_key)
+        else:
+            old = cached_key(d)
+            if enroll:
+                line = enroll(d, old)
+            elif old.startswith(target+" "):
+                line = trusted_line(d, old.split(" ", 1)[1])
+            else:
+                message = "Ключ SSH не подтверждён."
+                if pending.exists():
+                    saved = pending.read_text()
+                    if saved.startswith(stamp):
+                        message = saved[len(stamp):]
+                raise EnrollmentError(message)
+        if not line.startswith(target+" "):
+            raise EnrollmentError("Адрес ключа SSH отличается от адреса устройства.")
+        if line != cached_key(d):
+            write_private(path, line+"\n")
+        d["known_hosts"] = str(path.resolve())
+        if pending.exists():
+            pending.unlink()
+    except (EnrollmentError, ValueError) as exc:
+        # Only expose messages from EnrollmentError or trusted_line, never raw SSH exceptions.
+        if enroll:
+            write_private(pending, stamp+str(exc))
+        d["setup_error"] = f"{exc} Проверьте .env и повторите ./start.sh."
+
+
 def load(enroll=None):
     global CYCLE, STALE, LABELS, TARGETS
     os.umask(0o077)
@@ -143,24 +193,11 @@ def load(enroll=None):
     if os.environ.get("PORTLINE_MODE", "live") != "live":
         raise ValueError("Неизвестный режим панели.")
     cfg = parse_env(os.environ)
-    pins = {}
     for d in cfg["devices"]:
-        path = DATA / (d["id"] + ".hosts")
-        public_key = d.pop("public_key")
-        if public_key:
-            line = trusted_line(d, public_key)
-        else:
-            old = path.read_text().strip() if path.exists() else ""
-            if enroll:
-                line = enroll(d, old)
-            elif old.startswith(host_target(d)+" "):
-                line = trusted_line(d, old.split(" ", 1)[1])
-            else:
-                raise ValueError(f'{d["name"]}: нет проверенного ключа SSH. Запустите bash start.sh.')
-        pins[path] = line
-        d["known_hosts"] = str(path.resolve())
-    for path, line in pins.items():
-        write_private(path, line+"\n")
+        prepare_key(d, enroll)
+        if enroll:
+            status = d.get("setup_error", "Ключ SSH сохранён или уже подтверждён.")
+            print(f'{d["name"]} ({host_target(d)}) · {status}', flush=True)
     CYCLE, STALE = cfg["cycle"], cfg["stale"]
     LABELS, TARGETS = cfg["labels"], cfg["targets"]
     return cfg

@@ -36,6 +36,27 @@ def disabled_algorithms(vendor: str, legacy: bool = False) -> dict[str, list[str
     return blocked
 
 
+def negotiation_error(device, exc):
+    """Return a short explanation for the failing SSH phase, without driver logs."""
+    reason = str(exc).lower()
+    option = device.get("id", "switch").upper() + "_LEGACY"
+    if "kex" in reason:
+        message = "Нет общего алгоритма обмена ключами SSH (KEX)."
+    elif "host key" in reason or "hostkey" in reason:
+        message = "Нет общего алгоритма ключа сервера SSH."
+    elif "cipher" in reason:
+        return "Нет общего шифра SSH. Проверьте поддерживаемые шифры и версию прошивки."
+    elif "mac" in reason:
+        return "Нет общего алгоритма контроля целостности SSH (MAC)."
+    else:
+        return "Не удалось согласовать параметры SSH. Проверьте версию прошивки."
+    if device["vendor"] == "cisco" and not device.get("legacy"):
+        return f"{message} Если этому Cisco нужны group1-sha1 и ssh-dss, задайте {option}=1 в .env."
+    if device.get("legacy"):
+        return f"{message} Уже задано {option}=1. Проверьте адрес, порт и поддержку SSH на устройстве."
+    return message + " Проверьте настройки SSH на устройстве."
+
+
 class _Huawei(HuaweiSSH):
     def special_login_handler(self, delay_factor=1.0):
         # Netmiko 4.8's default handler can answer Y to prompts that save
@@ -104,10 +125,10 @@ def _connect(device):
     except Exception as exc:
         # Netmiko wraps host verification and negotiation errors as timeouts.
         text = str(exc).lower()
+        if "incompatible" in text or "no acceptable" in text:
+            raise DriverError(negotiation_error(device, exc)) from None
         if "known_hosts" in text or "host key for" in text or "hostkey" in text:
             raise DriverError("SSH не подтвердил ключ устройства. Сверьте его с known_hosts.") from None
-        if "incompatible" in text or "no acceptable" in text:
-            raise DriverError("Нет совместимых алгоритмов SSH. Проверьте прошивку коммутатора.") from None
         raise DriverError("Не удалось открыть сеанс SSH. Проверьте адрес, порт и доступность устройства.") from None
 
 

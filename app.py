@@ -72,6 +72,8 @@ def refresh():
         key = d["id"]
         if sandbox:
             publish(key, samples[key])
+        elif d.get("setup_error"):
+            publish(key, error=d["setup_error"])
         elif key not in paused and locks[key].acquire(blocking=False):
             threading.Thread(target=poll, args=(d,), daemon=True).start()
 

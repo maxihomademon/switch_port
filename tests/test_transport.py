@@ -198,7 +198,7 @@ class TransportTests(unittest.TestCase):
         switch = FakeSwitch("cisco", legacy=True)
         with switch.device() as device:
             device["legacy"] = False
-            with self.assertRaisesRegex(sshdriver.DriverError, "алгоритмов"):
+            with self.assertRaisesRegex(sshdriver.DriverError, "KEX"):
                 sshdriver.collect(device)
         self.assertEqual(switch.sessions, [])
 

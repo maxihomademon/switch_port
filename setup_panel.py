@@ -2,31 +2,84 @@
 import base64
 import hashlib
 import json
+import logging
+import os
 import socket
 import sys
 
 import paramiko
 
 import settings
-from sshdriver import disabled_algorithms
+from sshdriver import disabled_algorithms, negotiation_error
+
+logging.getLogger("portline.enrollment").setLevel(logging.CRITICAL)
+
+
+def describe(d):
+    target = settings.host_target(d)
+    print(f'{d["name"]} ({target}) · {d["vendor"]} · {d["id"].upper()}_LEGACY={int(d["legacy"])}', flush=True)
+
+
+def handshake(d):
+    """Get the server key without ever sending a username or password."""
+    disabled = disabled_algorithms(d["vendor"], d["legacy"])
+    try:
+        with socket.create_connection((d["host"], d["port"]), timeout=10) as sock:
+            with paramiko.Transport(sock, disabled_algorithms=disabled) as ssh:
+                # The CLI presents a concise per-switch error instead of Paramiko's raw stack trace.
+                ssh.set_log_channel("portline.enrollment")
+                ssh.start_client(timeout=15)
+                key = ssh.get_remote_server_key()
+    except paramiko.ssh_exception.IncompatiblePeer as exc:
+        raise settings.EnrollmentError(negotiation_error(d, exc)) from None
+    except TimeoutError:
+        raise settings.EnrollmentError("Истекло время ожидания SSH.") from None
+    except ConnectionRefusedError:
+        raise settings.EnrollmentError("Подключение к порту SSH отклонено.") from None
+    except (EOFError, OSError, paramiko.SSHException, ValueError):
+        raise settings.EnrollmentError("Сеанс SSH не установлен. Проверьте сеть, адрес и порт SSH.") from None
+    fp = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+    print(f"  SSH · {key.get_name()} · SHA256:{fp}", flush=True)
+    return f"{settings.host_target(d)} {key.get_name()} {key.get_base64()}"
 
 
 def pin(d, old):
+    describe(d)
     target = settings.host_target(d)
     if old.startswith(target+" "):
         return settings.trusted_line(d, old.split(" ", 1)[1])
-    with socket.create_connection((d["host"], d["port"]), timeout=10) as sock:
-        with paramiko.Transport(sock, disabled_algorithms=disabled_algorithms(d["vendor"],d["legacy"])) as ssh:
-            ssh.start_client(timeout=15)
-            key = ssh.get_remote_server_key()
-            fp = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
-            line = f"{target} {key.get_name()} {key.get_base64()}"
     if old:
         print("Адрес изменился. Проверьте новый ключ.")
-    print(f'{d["name"]}  {target}  {key.get_name()}  SHA256:{fp}')
-    if input("Отпечаток сверен через доверенный канал и совпадает? (да/нет) ").strip().lower() not in ("да","yes"):
-        raise ValueError("Ключ не подтверждён.")
+    line = handshake(d)
+    try:
+        reply = input("Отпечаток сверен через доверенный канал и совпадает? (да/нет) ")
+    except EOFError:
+        reply = ""
+    if reply.strip().lower() not in ("да", "yes", "y", "д"):
+        raise settings.EnrollmentError("Ключ SSH не подтверждён. Опрос отключён.")
     return line
+
+
+def check():
+    """Probe only configured endpoints. Never save a key or authenticate."""
+    failures = 0
+    for d in settings.parse_env(os.environ)["devices"]:
+        describe(d)
+        try:
+            line = handshake(d)
+            expected = (settings.trusted_line(d, d["public_key"])
+                        if d["public_key"] else settings.cached_key(d))
+            if not expected or not expected.startswith(settings.host_target(d) + " "):
+                print("  SSH согласован. Для подтверждения ключа запустите ./start.sh.")
+            elif expected != line:
+                raise settings.EnrollmentError("ВНИМАНИЕ! Ключ отличается от сохранённого. Сверьте отпечаток.")
+            else:
+                print("  SSH согласован, ключ совпадает.")
+        except (settings.EnrollmentError, ValueError) as exc:
+            print(f"  Ошибка · {exc}")
+            failures += 1
+    print(f"Проверка SSH завершена без входа по паролю. Ошибок: {failures}.")
+    return int(bool(failures))
 
 
 def migrate(old):
@@ -68,11 +121,14 @@ if __name__ == "__main__":
             if not settings.CONFIG.is_file():
                 sys.exit("Нет старого /data/settings.json. Проверьте имя проекта и том Docker.")
             sys.stdout.write(migrate(json.loads(settings.CONFIG.read_text())))
+        elif sys.argv[1:] == ["check"]:
+            sys.exit(check())
         elif not sys.argv[1:]:
             cfg = settings.load(enroll=pin)
             if not cfg:
                 sys.exit("Для настройки укажите рабочий режим.")
-            print(f'Настройки проверены. Коммутаторов: {len(cfg["devices"])}.')
+            ready = sum("known_hosts" in d for d in cfg["devices"])
+            print(f'К опросу готовы {ready} из {len(cfg["devices"])}. Панель продолжит запуск.')
         else:
             sys.exit("Неизвестный параметр.")
     except (KeyboardInterrupt, EOFError):
