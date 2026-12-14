@@ -229,8 +229,13 @@ def _status(vendor, table, get):
         m = _PORT[vendor].match(line)
         if not m:
             continue
-        port = get(normalize_port(vendor, m[0]))
+        name = normalize_port(vendor, m[0])
         rest = line[m.end():].strip().lower()
+        # SG lists a placeholder for every unused aggregation slot. Do not
+        # create ports from those rows. Keep real channels, even when down.
+        if vendor == "cisco" and name.startswith("po") and re.fullmatch(r"(?:--\s+)*not present", rest):
+            continue
+        port = get(name)
         if vendor == "huawei":
             # PHY column, before protocol. *down means administratively down.
             state = re.match(r"(\*down|up|down|admin(?:istratively)?\s+down)\b", rest)
@@ -262,6 +267,12 @@ def _macs(vendor, table, get):
         # CPU, routed entries and discard entries do not identify a physical port.
         if re.search(r"\b(?:cpu|router|drop|discard|blackhole|vlanif\d+)\b", line, re.I):
             continue
+        # SG's own management MAC is on logical port 0. Unknown destinations
+        # and dynamic entries with a missing port must still fail validation.
+        if vendor == "cisco" and re.fullmatch(r"\s+0\s+self\s*", line[mac.end():], re.I):
+            own_vlan = re.fullmatch(r"\s*(\d{1,4})\s+", line[:mac.start()])
+            if own_vlan and _valid(int(own_vlan[1])):
+                continue
         before = re.search(r"\b(\d{1,4})\s+$", line[:mac.start()])
         after = re.match(r"\s+(\d{1,4})(?=[/\s]|$)", line[mac.end():])
         vid = _valid(int((before or after)[1])) if before or after else None
@@ -281,7 +292,54 @@ def _macs(vendor, table, get):
     return bool(found or empty) and not failed and not _ERROR.search(table)
 
 
+def _sg_neighbors(table, get):
+    """Read fixed-width SG LLDP rows, including wrapped Port ID and System Name."""
+    header = re.search(
+        r"(?im)^ *port +device +id +port +id +system +name +capabilities +ttl *\r?\n"
+        r"( *-+(?: +-+){5} *)\r?$", table,
+    )
+    if not header:
+        return None  # Another layout, use the generic parser.
+    columns = [m.span() for m in re.finditer(r"-+", header[1])]
+    failed = bool(_PORT["cisco"].search(table[:header.start()]))
+    previous = None
+    wrap_remote = wrap_name = False
+    remaining = 0
+    for raw in table[header.end():].splitlines():
+        if not raw.strip():
+            previous = None
+            continue
+        if (raw[:columns[0][0]].strip() or raw[columns[-1][1]:].strip()
+                or any(raw[left[1]:right[0]].strip() for left, right in zip(columns, columns[1:]))):
+            failed, previous = True, None
+            continue
+        local, device, remote, name, caps, ttl = (raw[a:b].strip() for a, b in columns)
+        if not local and not device and not caps and not ttl and (remote or name):
+            # A continuation is valid only after a full-width field. A remote
+            # Port ID resembling giN must never create a new local interface.
+            if not previous or (remote and not wrap_remote) or (name and not wrap_name):
+                failed, previous = True, None
+                continue
+            previous["neighbor"] += name[:remaining]
+            remaining = max(0, remaining - len(name))
+        elif _PORT["cisco"].fullmatch(local) and device and remote and ttl.isdigit():
+            previous = get(normalize_port("cisco", local))
+            neighbor = name if name and name not in ("-", "--") else device
+            previous["neighbor"] = ", ".join(filter(None, (previous["neighbor"], neighbor[:100])))
+            remaining = max(0, 100 - len(neighbor))
+        else:
+            failed, previous = True, None
+            continue
+        wrap_remote = len(remote) == columns[2][1] - columns[2][0]
+        wrap_name = len(name) == columns[3][1] - columns[3][0]
+    return not failed and not _ERROR.search(table)
+
+
 def _neighbors(vendor, table, get):
+    if vendor == "cisco":
+        result = _sg_neighbors(table, get)
+        if result is not None:
+            return result
     # Small Business and VRP both normally list the local port first. IOS can
     # list Device ID first. Never use a remote interface as the local one.
     device_first = False

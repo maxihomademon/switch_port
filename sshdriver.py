@@ -143,6 +143,8 @@ _ERROR = re.compile(
 
 
 def _connect(device):
+    if device.get("protocol", "ssh") != "ssh":
+        raise DriverError("SSH для этого коммутатора отключён.")
     try:
         vendor = device["vendor"]
         if vendor not in _READ:
@@ -324,6 +326,8 @@ def collect(device: dict, diagnostics=None) -> dict:
 
 def commands(device: dict, port_id: str, vlan: int) -> list[str]:
     """Generate the complete configuration preview from typed, bounded inputs."""
+    if device.get("protocol", "ssh") != "ssh":
+        raise DriverError("Смена VLAN через SNMP запрещена.")
     if type(vlan) is not int or not 1 <= vlan <= 4094:
         raise DriverError("Недопустимый номер VLAN.")
     vendor = device["vendor"]

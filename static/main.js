@@ -94,7 +94,7 @@ function cards(hits,focused){
   });
   const state=d.error?'down':d.stale?'unknown':'up';
   return `<article class="card ${selected?'chosen':''}" data-switch="${esc(d.id)}">
-   <div class="cardhead"><div class="vendor">${brand(d.vendor)}</div><div><h2>${esc(d.name)}</h2><div class="ip">${esc(d.host)}</div></div>
+   <div class="cardhead"><div class="vendor">${brand(d.vendor)}</div><div><h2>${esc(d.name)}</h2><div class="ip">${esc(d.host)}${d.protocol==='snmpv2c'?' · SNMP':''}</div></div>
    <span class="online ${state}">${d.error?'Нет связи':d.stale?(d.busy?'Опрос…':'Нет данных'):'В сети'}</span></div>
    <div class="map">${tiles.slice(0,48).join('')}</div>
    <div class="cardfoot"><span><strong>${count} из ${tiles.length}</strong> активны${tiles.length>48?` · ещё ${tiles.length-48} в таблице`:''}</span><button class="link">${selected?'Сбросить':'Порты'} ${ico(selected?'close':'arrow',15)}</button></div>
@@ -105,7 +105,7 @@ function cards(hits,focused){
 function matches({p,d},q,vid,s,status){
  if(s&&s!==d.id||status&&![p.mode,p.status].includes(status))return false;
  const mac=isMAC(q),v=q.match(/^(?:vlan\s*)?(\d{1,4})$/);
- const tags=p.macs.filter(m=>(!vid||m.vlan===vid)&&(!v||m.vlan===+v[1])&&(!mac||clean(m.mac).includes(clean(q))));
+ const tags=p.macs.filter(m=>(!vid||m.vlan===vid||(!m.vlan&&p.vlan===vid))&&(!v||m.vlan===+v[1])&&(!mac||clean(m.mac).includes(clean(q))));
  if(vid&&p.vlan!==vid&&!tags.length)return false;
  const text=[p.note,p.description,p.id,p.neighbor,d.name,d.host,model.labels[p.vlan]||''].join(' ').toLowerCase();
  if(v)return p.vlan===+v[1]||tags.length>0||(!q.startsWith('vlan')&&p.note.includes(q));
@@ -121,14 +121,21 @@ function render(){
  cards(new Set(rows.map(r=>r.key)),focused);
  $('#summary').hidden=!focused&&!s;
  const direct=rows.filter(({p,d})=>!d.stale&&p.mode==='access'&&p.status==='up'&&p.macs.some(m=>clean(m.mac)===clean(q)));
- const label=byMac&&clean(q).length===12?(direct.length===1?'Вероятное подключение · '+direct[0].d.name+' / '+direct[0].p.id:direct.length?'Несколько портов Access, проверьте подключение':'Точное место подключения не определено'):'';
+ let label='';
+ if(byMac&&clean(q).length===12){
+  if(direct.length===1)label='Вероятное подключение · '+direct[0].d.name+' / '+direct[0].p.id;
+  else if(direct.length)label='Несколько портов Access, проверьте подключение';
+  else if(rows.length===1&&!rows[0].d.stale&&rows[0].d.protocol==='snmpv2c')
+   label='MAC виден на '+rows[0].d.name+' / '+rows[0].p.id+' · Прямое подключение не подтверждено';
+  else label='Точное место подключения не определено';
+ }
  $('#summary').innerHTML=`<span>Найдено портов: <b>${rows.length}</b> ${label?" · "+esc(label):""}</span><button class="link" id="reset">Сбросить фильтры ${ico('close',15)}</button>`;
  $('#reset').onclick=()=>{$$('#ports .filters input,#ports .filters select').forEach(el=>el.value='');page=1;render()};
  $('#rows').innerHTML=paging(rows,'ports').map(({p,d,key})=>{
   const compare=vid||+(q.match(/^(?:vlan\s*)?(\d{1,4})$/)?.[1]||0);
-  const mac=p.macs.find(m=>(!byMac||clean(m.mac).includes(clean(q)))&&(!compare||m.vlan===compare))||p.macs[0];
+  const mac=p.macs.find(m=>(!byMac||clean(m.mac).includes(clean(q)))&&(!compare||m.vlan===compare||(!m.vlan&&p.vlan===compare)))||p.macs[0];
   const transit=p.mode!=='access';
-  const fromMac=mac&&(!p.vlan||(transit&&(byMac||compare)));
+  const fromMac=mac?.vlan&&(!p.vlan||(transit&&(byMac||compare)));
   const display=fromMac?mac.vlan:p.vlan;
   return `<tr data-key="${esc(key)}" tabindex="0">
   <td><span class="inline">${ico('switch',18)}${esc(d.name)}${d.stale?' ⚠':''}</span></td>
@@ -177,15 +184,16 @@ function openPort(row){
  const q=$('#query').value.toLowerCase(), matches=m=>isMAC(q)&&clean(m.mac).includes(clean(q));
  const list=[...p.macs].sort((a,b)=>+matches(b)-+matches(a));
  const comment=()=>$('#comment').value.trim();
- openDialog(title,`<div class="meta">${badge(p)} ${esc(d.host)} · ${esc(p.mode.toUpperCase())}</div>
+ const snmp=d.protocol==='snmpv2c';
+ openDialog(title,`<div class="meta">${badge(p)} ${esc(d.host)} · ${snmp?'SNMP · только чтение':esc(p.mode.toUpperCase())}</div>
  ${d.stale?'<div class="warning">Данные устарели. Обновите коммутатор.</div>':''}
- ${item(p.mode==='trunk'?'PVID / Native VLAN':'Текущий VLAN',vtag(p.vlan))}
+ ${item(snmp?'PVID порта':p.mode==='trunk'?'PVID / Native VLAN':'Текущий VLAN',vtag(p.vlan))}
  ${p.speed?item('Скорость',esc(p.speed)+(/^\d+$/.test(p.speed)?' Мбит/с':'')):''}
  ${p.neighbor?item('Сосед LLDP',esc(p.neighbor)):''}
  ${p.description?item('Описание на коммутаторе',esc(p.description)):''}
  <section><h3>MAC-адреса · ${list.length}</h3>
  <div class="maclist">${list.map(m=>`<div class="details"><div>${mono(m.mac)}</div><span>VLAN ${vtag(m.vlan,false)}</span></div>`).join('')||'<span class="muted">Нет записей в таблице MAC</span>'}</div>
- ${p.mode==='trunk'?'<p class="small">Транзитный порт. Устройства могут быть подключены к другому коммутатору.</p>':''}</section>
+ ${snmp?'<p class="small">PVID относится к входящим кадрам без тега. Прочерк у MAC означает, что VLAN этой записи неизвестен.</p>':p.mode==='trunk'?'<p class="small">Транзитный порт. Устройства могут быть подключены к другому коммутатору.</p>':''}</section>
  <section><h3><label for="comment">Комментарий к розетке</label></h3>
  <textarea maxlength="500" id="comment" placeholder="Например, кабинет 305, розетка 12, принтер">${esc(p.note)}</textarea>
  <p class="small" id="noteHint">Хранится в панели. Описание на коммутаторе не меняется.</p>

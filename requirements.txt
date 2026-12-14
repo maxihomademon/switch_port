@@ -3,3 +3,4 @@ uvicorn==0.52.1
 netmiko==4.8.0
 paramiko==3.5.1
 cryptography==51.0.1
+pysnmp==7.1.36

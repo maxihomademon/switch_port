@@ -55,6 +55,17 @@ class PanelTests(unittest.TestCase):
         with self.assertRaises(a.HTTPException):
             a.check(self.d,snap,a.Plan(**self.data))
 
+    def test_snmp_forbids_preview_even_on_an_otherwise_writable_port(self):
+        a = self.a
+        with patch.dict(self.d, protocol="snmpv2c", community="read-only-test-value"):
+            result = a.state()
+            self.assertNotIn(self.d["community"], json.dumps(result))
+            self.assertEqual(result["devices"][0]["targets"], [])
+            self.assertIn("SNMP", result["devices"][0]["ports"][0]["blocked"])
+            with self.assertRaises(a.HTTPException) as rejection:
+                a.preview(a.Plan(**self.data), "demo")
+            self.assertEqual(rejection.exception.status_code, 409)
+
     def test_confirmation_and_audit(self):
         a = self.a
         preview = a.preview(a.Plan(**self.data), "demo")

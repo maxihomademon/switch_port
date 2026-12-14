@@ -1,4 +1,4 @@
-"""Read the Compose .env and validate it before opening SSH connections."""
+"""Validate the Compose .env before contacting any switch."""
 import base64
 import hashlib
 import hmac
@@ -88,25 +88,37 @@ def parse_env(env):
         vendor = field(key+"VENDOR").lower()
         if vendor not in ("cisco", "huawei"):
             raise ValueError(key+"VENDOR: укажите cisco или huawei.")
-        legacy = flag(key+"LEGACY")
-        if legacy and vendor != "cisco":
-            raise ValueError(key+"LEGACY: поддерживается только для Cisco.")
+        protocol = field(key+"PROTOCOL", "ssh").lower()
+        if protocol not in ("ssh", "snmpv2c") or (protocol == "snmpv2c" and vendor != "cisco"):
+            raise ValueError(key+"PROTOCOL: укажите ssh или для Cisco snmpv2c.")
         try:
             host = str(ipaddress.IPv4Address(field(key+"HOST")))
         except ValueError:
             raise ValueError(key+"HOST: нужен IPv4-адрес.") from None
-        writable = split(env.get(key+"WRITABLE", ""))
-        pattern = r"gi(?:[0-9]{1,3}/[0-9]{1,3}/)?[0-9]{1,3}" if vendor == "cisco" else r"GE[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}"
-        if any(not re.fullmatch(pattern, p) for p in writable):
-            raise ValueError(key+"WRITABLE: проверьте формат имён клиентских портов.")
         d = dict(id=prefix.lower(), name=field(key+"NAME", prefix).strip(),
-                 host=host, port=number(key+"PORT",22,1,65535), vendor=vendor,
-                 username=field(key+"USERNAME"), password=field(key+"PASSWORD"),
-                 secret=env.get(key+"SECRET", ""), legacy=legacy, writable=writable,
-                 save=flag(key+"SAVE"), public_key=env.get(key+"HOST_KEY", "").strip())
+                 host=host, vendor=vendor, protocol=protocol)
+        if protocol == "snmpv2c":
+            # Never reuse the SSH password, TCP port or permission to write.
+            community = env.get(key+"SNMP_COMMUNITY", "")
+            d.update(port=number(key+"SNMP_PORT",161,1,65535), community=community,
+                     writable=[], save=False)
+            if not community.strip() or not re.fullmatch(r"[ -~]{1,64}", community):
+                d["setup_error"] = key+"SNMP_COMMUNITY: укажите строку доступа в .env (1–64 печатных символа ASCII)."
+        else:
+            legacy = flag(key+"LEGACY")
+            if legacy and vendor != "cisco":
+                raise ValueError(key+"LEGACY: поддерживается только для Cisco.")
+            writable = split(env.get(key+"WRITABLE", ""))
+            pattern = r"gi(?:[0-9]{1,3}/[0-9]{1,3}/)?[0-9]{1,3}" if vendor == "cisco" else r"GE[0-9]{1,3}/[0-9]{1,3}/[0-9]{1,3}"
+            if any(not re.fullmatch(pattern, p) for p in writable):
+                raise ValueError(key+"WRITABLE: проверьте формат имён клиентских портов.")
+            d.update(port=number(key+"PORT",22,1,65535),
+                     username=field(key+"USERNAME"), password=field(key+"PASSWORD"),
+                     secret=env.get(key+"SECRET", ""), legacy=legacy, writable=writable,
+                     save=flag(key+"SAVE"), public_key=env.get(key+"HOST_KEY", "").strip())
         if any((d["host"], d["port"]) == (other["host"], other["port"]) or
                d["id"] == other["id"] or d["name"] == other["name"] for other in devices):
-            raise ValueError("Повторяются идентификаторы, имена либо адреса с портом SSH.")
+            raise ValueError("Повторяются идентификаторы, имена либо адреса с портом.")
         devices.append(d)
     password, digest = env.get("ADMIN_PASSWORD",""), env.get("ADMIN_HASH","")
     if password and not digest and 12 <= len(password) <= 512 and password.strip():
@@ -194,6 +206,11 @@ def load(enroll=None):
         raise ValueError("Неизвестный режим панели.")
     cfg = parse_env(os.environ)
     for d in cfg["devices"]:
+        if d["protocol"] == "snmpv2c":
+            if enroll:
+                status = d.get("setup_error", "SNMPv2c · только чтение")
+                print(f'{d["name"]} ({d["host"]}:{d["port"]}/UDP) · {status}', flush=True)
+            continue
         prepare_key(d, enroll)
         if enroll:
             status = d.get("setup_error", "Ключ SSH сохранён или уже подтверждён.")

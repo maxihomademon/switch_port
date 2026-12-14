@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 import demo
 import settings
+import snmpdriver
 import sshdriver
 from switchparse import normalize_mac
 
@@ -55,14 +56,15 @@ def publish(ident, snap=None, error=""):
 def poll(device):
     ident = device["id"]
     try:
-        publish(ident, sshdriver.collect(device))
+        driver = snmpdriver if device.get("protocol") == "snmpv2c" else sshdriver
+        publish(ident, driver.collect(device))
     except sshdriver.AuthError as e:
         paused.add(ident)
         publish(ident, error=str(e) + " Опрос приостановлен до перезапуска панели.")
     except sshdriver.DriverError as e:
         publish(ident, error=str(e))
     except Exception:
-        publish(ident, error="Ошибка опроса. Проверьте SSH и формат вывода CLI.")
+        publish(ident, error="Ошибка опроса. Запустите ./start.sh diagnose для проверки устройства.")
     finally:
         locks[ident].release()
 
@@ -182,6 +184,8 @@ def logout(response: Response, token=Depends(auth)):
 
 
 def block_reason(d, snap, p):
+    if d.get("protocol") == "snmpv2c":
+        return "SNMP работает только на чтение. VLAN можно изменить в веб-интерфейсе коммутатора."
     if p["mode"] != "access" or not p["explicit_access"]:
         return "Изменения доступны только на явно настроенном порту Access вне агрегации."
     if p["id"] not in d["writable"]:
@@ -219,9 +223,11 @@ def state(_=Depends(auth)):
                 p["note"] = notes.get((key,d["host"],p["id"]), "")
                 p["blocked"] = "Нет актуальных данных." if stale(rec) else block_reason(d, snap, p)
             result.append(dict(id=key, name=d["name"], vendor=d["vendor"], host=d["host"],
+                               protocol=d.get("protocol", "ssh"),
                                timestamp=rec.get("time"), error=rec.get("error"), stale=stale(rec),
                                busy=locks[key].locked(), ports=ports, warnings=snap.get("warnings", []),
-                               targets=sorted(settings.TARGETS.intersection(snap.get("vlans", []))),
+                               targets=[] if d.get("protocol") == "snmpv2c" else
+                               sorted(settings.TARGETS.intersection(snap.get("vlans", []))),
                                save=d.get("save",False)))
     return dict(demo=sandbox, devices=result, labels=settings.LABELS, cycle=CYCLE)
 

@@ -10,12 +10,16 @@ import sys
 import paramiko
 
 import settings
+import snmpdriver
 from sshdriver import DriverError, collect, disabled_algorithms, negotiation_error
 
 logging.getLogger("portline.enrollment").setLevel(logging.CRITICAL)
 
 
 def describe(d):
+    if d.get("protocol") == "snmpv2c":
+        print(f'{d["name"]} ({d["host"]}:{d["port"]}/UDP) · SNMPv2c · только чтение', flush=True)
+        return
     target = settings.host_target(d)
     print(f'{d["name"]} ({target}) · {d["vendor"]} · {d["id"].upper()}_LEGACY={int(d["legacy"])}', flush=True)
 
@@ -65,6 +69,14 @@ def check():
     failures = 0
     for d in settings.parse_env(os.environ)["devices"]:
         describe(d)
+        if d["protocol"] == "snmpv2c":
+            # "check" must not transmit secrets, including the SNMP community.
+            if d.get("setup_error"):
+                print("  Ошибка · " + d["setup_error"])
+                failures += 1
+            else:
+                print(f'  Проверка SSH пропущена. Для опроса выполните ./start.sh diagnose {d["id"].upper()}')
+            continue
         try:
             line = handshake(d)
             expected = (settings.trusted_line(d, d["public_key"])
@@ -100,11 +112,12 @@ def diagnose(names):
             continue
         describe(d)
         if d.get("setup_error"):
-            report("SSH", d["setup_error"])
+            report("SNMP" if d.get("protocol") == "snmpv2c" else "SSH", d["setup_error"])
             failed = True
             continue
         try:
-            snapshot = collect(d, diagnostics=report)
+            fetch = snmpdriver.collect if d.get("protocol") == "snmpv2c" else collect
+            snapshot = fetch(d, diagnostics=report)
         except DriverError as exc:
             report("Ошибка", str(exc))
             failed = True
@@ -164,11 +177,11 @@ if __name__ == "__main__":
             cfg = settings.load(enroll=pin)
             if not cfg:
                 sys.exit("Для настройки укажите рабочий режим.")
-            ready = sum("known_hosts" in d for d in cfg["devices"])
+            ready = sum(not d.get("setup_error") for d in cfg["devices"])
             print(f'К опросу готовы {ready} из {len(cfg["devices"])}. Панель продолжит запуск.')
         else:
             sys.exit("Неизвестный параметр.")
     except (KeyboardInterrupt, EOFError):
         sys.exit("Настройка прервана. Запустите bash start.sh в терминале.")
     except (OSError, ValueError, paramiko.SSHException) as exc:
-        sys.exit(f"Проверьте .env и доступ по SSH. {exc}")
+        sys.exit(f"Проверьте .env и доступ к оборудованию. {exc}")
