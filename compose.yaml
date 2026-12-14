@@ -1,0 +1,24 @@
+services:
+  panel:
+    build: .
+    image: portline:1.0
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${PANEL_PORT:-3000}:3000"
+    volumes:
+      - panel-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SECURE_COOKIE: "${SECURE_COOKIE:-0}"
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  panel-data:

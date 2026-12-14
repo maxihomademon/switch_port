@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Portline · Порты сети</title>
+  <link rel="icon" href="/static/mark.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/main.js"></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><img src="/static/mark.svg" width="34" height="34" alt="">Portline</div>
+  <nav hidden><button data-tab="ports" class="selected"><i data-icon="layers"></i>Порты сети</button><button data-tab="history"><i data-icon="history"></i>Журнал изменений</button></nav>
+  <div class="tools" hidden><span id="demo" hidden><i data-icon="flask"></i>Деморежим</span><button class="icon" id="help" title="Справка" aria-label="Справка"><i data-icon="help"></i></button><button class="icon" id="logout" title="Выйти" hidden><i data-icon="exit"></i></button></div>
+</div></header>
+<main class="wrap">
+<div id="loading">Загрузка данных…</div>
+<form hidden id="login" class="panel">
+  <h1>Вход в Portline</h1><label>Логин<input name="username" autocomplete="username" required value="admin"></label>
+  <label>Пароль<input type="password" name="password" required autocomplete="current-password"></label>
+  <div class="error"></div><button class="primary">Войти</button>
+</form>
+<section id="ports" hidden>
+  <div class="titlebar"><h1>Коммутаторы <span class="count" id="total"></span></h1>
+   <div class="refresh"><span id="stamp"></span><button id="refresh"><i data-icon="refresh"></i>Обновить</button></div>
+  </div>
+  <div id="devices"></div>
+  <div class="legend"><span><b class="up"></b>Подключён</span><span><b class="down"></b>Нет связи</span><span><b class="trunk"></b>Trunk</span><span><b class="disabled"></b>Отключён</span><span id="unknown" hidden><b class="unknown"></b>Нет данных</span></div>
+  <div id="alerts"></div>
+  <section class="panel">
+    <div class="filters">
+      <div class="search"><i data-icon="search"></i><input id="query" type="search" aria-label="Поиск портов" placeholder="MAC, комментарий, VLAN или порт" autocomplete="off"><kbd>/</kbd></div>
+      <select id="sw" aria-label="Коммутатор"><option value="">Все коммутаторы</option></select>
+      <select id="vlan" aria-label="VLAN"><option value="">Все VLAN</option></select>
+      <select id="status" aria-label="Состояние"><option value="">Все состояния</option><option value="up">Подключён</option><option value="down">Нет связи</option><option value="disabled">Отключён</option><option value="trunk">Trunk</option><option value="access">Access</option><option value="unknown">Нет данных</option></select>
+    </div>
+    <div id="summary" hidden></div>
+    <div class="scroll"><table><thead><tr>
+      <th>Коммутатор</th><th>Порт</th><th>Состояние</th><th>VLAN</th><th>MAC-адрес</th><th>Комментарий</th><th></th>
+    </tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="pager"></div>
+  </section>
+</section>
+<section hidden id="history">
+ <div class="titlebar"><h1>Журнал изменений</h1><button id="reload"><i data-icon="refresh"></i>Обновить</button></div>
+ <div class="panel">
+  <div class="filters"><div class="search"><i data-icon="search"></i><input type="search" id="hq" aria-label="Поиск в журнале" placeholder="Поиск по журналу"></div><select id="kind" aria-label="Тип записи"><option value="">Все изменения</option><option value="vlan">Смена VLAN</option><option value="note">Комментарии</option></select></div>
+  <div class="scroll"><table><thead><tr><th>Дата и время</th><th>Коммутатор</th><th>Порт</th><th>MAC-адрес</th><th>Изменение</th><th>Результат</th></tr></thead><tbody id="events"></tbody></table></div>
+  <div class="pager"></div>
+ </div>
+</section>
+</main>
+<dialog id="drawer" aria-labelledby="heading"></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
