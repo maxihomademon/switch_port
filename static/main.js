@@ -128,11 +128,12 @@ function render(){
   const compare=vid||+(q.match(/^(?:vlan\s*)?(\d{1,4})$/)?.[1]||0);
   const mac=p.macs.find(m=>(!byMac||clean(m.mac).includes(clean(q)))&&(!compare||m.vlan===compare))||p.macs[0];
   const transit=p.mode!=='access';
-  const display=transit&&mac&&(byMac||compare)?mac.vlan:p.vlan;
+  const fromMac=mac&&(!p.vlan||(transit&&(byMac||compare)));
+  const display=fromMac?mac.vlan:p.vlan;
   return `<tr data-key="${esc(key)}" tabindex="0">
   <td><span class="inline">${ico('switch',18)}${esc(d.name)}${d.stale?' ⚠':''}</span></td>
   <td><span class="port">${esc(p.id)}</span> ${['trunk','hybrid'].includes(p.mode)?`<span class="type">${p.mode==='trunk'?'Trunk':'Hybrid'}</span>`:''}</td>
-  <td>${badge(p)}</td><td>${vtag(display)}${transit&&display?` <small class="muted">${mac&&(byMac||compare)?'MAC':'PVID'}</small>`:''}</td>
+  <td>${badge(p)}</td><td>${vtag(display)}${(transit||fromMac)&&display?` <small class="muted">${fromMac?'MAC':'PVID'}</small>`:''}</td>
   <td>${mac?mono(mac.mac)+(p.macs.length>1?` <span class="muted">+${p.macs.length-1}</span>`:''):'<span class="muted">—</span>'}</td>
   <td><span class="note ${!p.note?'muted':''}" title="${esc(p.note||p.description)}">${esc(p.note||p.description)}</span></td>
   <td class="edit"><button class="icon" title="Открыть порт" aria-label="Открыть ${esc(d.name+' '+p.id)}">${ico('edit',17)}</button></td></tr>`;

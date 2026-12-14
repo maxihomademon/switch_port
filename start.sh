@@ -13,7 +13,7 @@ case "$action" in
       exit 1
     fi
     ;;
-  setup|check)
+  setup|check|diagnose)
     if [[ ! -f .env ]]; then
       echo 'Сначала выполните cp .env.example .env, chmod 600 .env и заполните .env.' >&2
       echo 'Для переноса с прежней версии используйте bash start.sh migrate.' >&2
@@ -22,7 +22,7 @@ case "$action" in
     chmod 600 .env
     export PORTLINE_MODE=live PORTLINE_ENV_FILE=.env
     ;;
-  *) echo "Используйте bash start.sh, bash start.sh check, bash start.sh demo или bash start.sh migrate" >&2; exit 1 ;;
+  *) echo "Используйте bash start.sh, bash start.sh check, bash start.sh diagnose, bash start.sh demo или bash start.sh migrate" >&2; exit 1 ;;
 esac
 docker compose version >/dev/null
 docker info >/dev/null
@@ -44,6 +44,11 @@ case "$action" in
     test -s "$tmp"
     ln "$tmp" .env
     echo 'Настройки перенесены в .env. Проверьте файл и выполните bash start.sh.'
+    exit 0
+    ;;
+  diagnose)
+    shift
+    docker compose run --rm --no-deps -T panel python setup_panel.py diagnose "$@"
     exit 0
     ;;
   check)

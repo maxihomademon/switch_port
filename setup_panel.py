@@ -10,7 +10,7 @@ import sys
 import paramiko
 
 import settings
-from sshdriver import disabled_algorithms, negotiation_error
+from sshdriver import DriverError, collect, disabled_algorithms, negotiation_error
 
 logging.getLogger("portline.enrollment").setLevel(logging.CRITICAL)
 
@@ -82,6 +82,41 @@ def check():
     return int(bool(failures))
 
 
+def diagnose(names):
+    """Run one read-only poll per selected switch after enrollment, without raw CLI output."""
+    cfg = settings.load()
+    if not cfg:
+        raise ValueError("Для диагностики нужен рабочий режим.")
+    selected = {name.lower() for name in names}
+    if selected - {d["id"] for d in cfg["devices"]}:
+        raise ValueError("Укажите идентификаторы коммутаторов из SWITCHES.")
+    failed = False
+
+    def report(command, result):
+        print(f"  {command} · {result}", flush=True)
+
+    for d in cfg["devices"]:
+        if selected and d["id"] not in selected:
+            continue
+        describe(d)
+        if d.get("setup_error"):
+            report("SSH", d["setup_error"])
+            failed = True
+            continue
+        try:
+            snapshot = collect(d, diagnostics=report)
+        except DriverError as exc:
+            report("Ошибка", str(exc))
+            failed = True
+            continue
+        ports = snapshot["ports"]
+        print(f'  Портов: {len(ports)}, с VLAN: {sum(p["vlan"] is not None for p in ports)}, '
+              f'записей MAC: {sum(len(p["macs"]) for p in ports)}.')
+        for warning in snapshot["warnings"]:
+            report("Предупреждение", warning)
+    return int(failed)
+
+
 def migrate(old):
     devices = old["devices"]
     result = {
@@ -121,6 +156,8 @@ if __name__ == "__main__":
             if not settings.CONFIG.is_file():
                 sys.exit("Нет старого /data/settings.json. Проверьте имя проекта и том Docker.")
             sys.stdout.write(migrate(json.loads(settings.CONFIG.read_text())))
+        elif sys.argv[1:2] == ["diagnose"]:
+            sys.exit(diagnose(sys.argv[2:]))
         elif sys.argv[1:] == ["check"]:
             sys.exit(check())
         elif not sys.argv[1:]:

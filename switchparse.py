@@ -143,6 +143,85 @@ def _config(vendor, config, get):
     return bool(seen) and not duplicate and not _ERROR.search(config)
 
 
+def _cisco_switchports(table):
+    """SG and IOS-style blocks can include VLANs for several *inactive* modes."""
+    blocks = re.split(r"(?im)^[ \t]*(?:port|interface|name)[ \t]*:[ \t]*([^\r\n]*)", table)
+    for label, body in zip(blocks[1::2], blocks[2::2]):
+        try:
+            name = normalize_port("cisco", label)
+        except ValueError:
+            continue
+        modes = set()
+        vids = {"any": set(), "access": set(), "trunk": set(), "hybrid": set()}
+        for raw in body.splitlines():
+            field, sep, value = " ".join(raw.lower().split()).partition(":")
+            if not sep:
+                continue
+            field, value = field.strip(), value.strip()
+            if field in ("port mode", "administrative mode", "operational mode", "switchport mode"):
+                mode = re.match(r"(?:static )?(access|trunk|general|hybrid)\b", value)
+                if mode:
+                    modes.add("hybrid" if mode[1] == "general" else mode[1])
+                elif value not in ("down", "notconnect", "--", "-"):
+                    modes.add("unknown")
+                continue
+            if field in ("access mode vlan", "access vlan"):
+                kind = "access"
+            elif field in ("trunking native mode vlan", "trunking native vlan", "trunk native vlan"):
+                kind = "trunk"
+            elif field in ("general pvid", "general mode pvid"):
+                kind = "hybrid"
+            elif field in ("pvid", "native vlan") or re.fullmatch(r"ingress untagged vlan(?: *\( *native *\))?", field):
+                kind = "any"
+            else:
+                continue
+            n = re.match(r"(\d{1,4})(?=$|\s|\()", value)
+            vids[kind].add(_valid(int(n[1])) if n else None)
+        if modes or any(vids.values()):
+            yield name, modes, vids
+
+
+def _huawei_switchports(table):
+    # Port, Link Type, PVID, Trunk VLAN List. Never infer a PVID from the last column.
+    for raw in table.splitlines():
+        line = raw.strip()
+        port = _PORT["huawei"].match(line)
+        if not port:
+            continue
+        row = re.match(r"\s+(access|trunk|hybrid)\s+(\S+)", line[port.end():], re.I)
+        if row:
+            pvid = _valid(int(row[2])) if re.fullmatch(r"\d{1,4}", row[2]) else None
+            yield normalize_port("huawei", port[0]), {row[1].lower()}, {"any": {pvid}}
+
+
+def _switchports(vendor, table, get, warnings):
+    """Fill missing display values only. A discrepancy vetoes writes on that port."""
+    rows = _cisco_switchports(table) if vendor == "cisco" else _huawei_switchports(table)
+    conflicts = set()
+    for name, modes, by_mode in rows:
+        port = get(name)
+        if port["mode"] != "unknown":
+            modes.add(port["mode"])
+        active = next(iter(modes)) if len(modes) == 1 else None
+        vids = by_mode["any"] | by_mode.get(active, set())
+        if port["vlan"] is not None:
+            vids.add(port["vlan"])
+        if len(modes) > 1 or "unknown" in modes:
+            port["explicit_access"] = False
+            conflicts.add(name)
+            continue
+        if active:
+            port["mode"] = active
+        if len(vids) > 1 or None in vids:
+            port["explicit_access"] = False
+            conflicts.add(name)
+        elif vids:
+            port["vlan"] = next(iter(vids))
+    if conflicts:
+        names = ", ".join(sorted(conflicts)[:8]) + ("…" if len(conflicts) > 8 else "")
+        warnings.append(f"Не удалось подтвердить режим или VLAN на портах {names}. Изменения на них запрещены.")
+
+
 def _status(vendor, table, get):
     count = 0
     for raw in table.splitlines():
@@ -239,6 +318,9 @@ def _neighbors(vendor, table, get):
     return known and not failed and not _ERROR.search(table)
 
 
+CONFIG_WARNING = "Не удалось полностью разобрать настройки интерфейсов."
+
+
 def parse(vendor, outputs):
     """Combine tables by local port name. Unavailable data stays unknown."""
     if vendor not in _PORT:
@@ -259,10 +341,11 @@ def parse(vendor, outputs):
         "vlan_ok": bool(vlans),
         "lldp_ok": _neighbors(vendor, lldp, get),
     }
+    _switchports(vendor, outputs.get("switchport") or "", get, warnings)
     if flags["config_ok"] or vlans:
         vlans.add(1)
     for flag, msg in (
-        ("config_ok", "Не удалось полностью разобрать настройки интерфейсов."),
+        ("config_ok", CONFIG_WARNING),
         ("status_ok", "Состояние портов недоступно."),
         ("mac_ok", "Таблица MAC-адресов недоступна или разобрана частично."),
         ("vlan_ok", "Не удалось определить список VLAN."),

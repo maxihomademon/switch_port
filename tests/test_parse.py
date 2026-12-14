@@ -158,6 +158,79 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(ports["GE0/0/47"]["vlan"], 100)
         self.assertEqual(ports["XGE0/0/1"]["mode"], "unknown")
 
+    def test_cisco_switchport_fallback(self):
+        table = """
+Port: gi2/1/1
+Administrative Mode: static access
+Operational Mode: access
+Access Mode VLAN: 100 (support)
+Trunking Native Mode VLAN: 1 (default)
+Port: GigabitEthernet 2/1/2
+Port Mode : Access
+Ingress UnTagged VLAN ( NATIVE ): 1
+Name: Gi2/1/25
+Administrative Mode: trunk
+Operational Mode: down
+Access Mode VLAN: 1 (default)
+Trunking Native Mode VLAN: 150(mgmt)
+Trunking VLANs Enabled: 99,100,150,220
+Interface: gi2/1/49
+Port Mode: General
+General PVID: 99
+"""
+        result = parse("cisco", {**CISCO, "config": "% Authorization failed", "switchport": table})
+        self.assertFalse(result["config_ok"])
+        self.assertEqual(result["vlans"], [1, 100])
+        self.assertEqual([(p["mode"], p["vlan"]) for p in result["ports"]],
+                         [("access", 100), ("access", 1), ("trunk", 150), ("hybrid", 99)])
+        self.assertTrue(all(not p["explicit_access"] for p in result["ports"]))
+        self.assertEqual(result["ports"][0]["macs"][0]["vlan"], 100)
+
+    def test_huawei_port_vlan_fallback(self):
+        result = parse("huawei", {"switchport": """
+Port                    Link Type    PVID  Trunk VLAN List
+-----------------------------------------------------------------
+GE0/0/1                 access       1     -
+GigabitEthernet0/0/4    ACCESS       99    -
+GE0/0/18                trunk        150   10 30 50 99 to 100
+                                           113 150 220
+XGigabitEthernet0/0/1   hybrid       100   -
+"""})
+        self.assertFalse(result["config_ok"])
+        self.assertFalse(result["vlan_ok"])
+        self.assertEqual(result["vlans"], [])
+        self.assertEqual([(p["mode"], p["vlan"]) for p in result["ports"]],
+                         [("access", 1), ("access", 99), ("trunk", 150), ("hybrid", 100)])
+        self.assertTrue(all(not p["explicit_access"] for p in result["ports"]))
+
+    def test_switchport_conflicts_block_writes(self):
+        for body in ("Administrative Mode: access\nOperational Mode: trunk",
+                     "Port Mode: Access\nAccess VLAN: 99",
+                     "Access Mode VLAN: 99 (local)",
+                     "Port Mode: trunk\nTrunking Native Mode VLAN: 100",
+                     "Port Mode: access\nAccess Mode VLAN: 4095",
+                     "Port Mode: access\nAccess Mode VLAN: 100\nPort: gi2/1/1\nPort Mode: general"):
+            result = parse("cisco", {**CISCO, "switchport": "Port: gi2/1/1\n" + body})
+            self.assertFalse(result["ports"][0]["explicit_access"])
+            self.assertTrue(result["ports"][1]["explicit_access"])
+            self.assertIn("gi2/1/1", str(result["warnings"]))
+        result = parse("huawei", {**HUAWEI, "switchport": "GE0/0/1 trunk 1 1-4094\nGE0/0/4 access 100 -"})
+        self.assertFalse(any(p["explicit_access"] for p in result["ports"]))
+        self.assertIn("GE0/0/4", str(result["warnings"]))
+
+    def test_switchport_only_fills_gaps(self):
+        table = "GE0/0/4 access 99 -\nGE0/0/6 access 99 -\nXGE0/0/1 trunk 1 1-4094"
+        result = parse("huawei", {**HUAWEI, "switchport": table})
+        self.assertEqual(result["warnings"], [])
+        self.assertTrue(result["config_ok"])
+        ports = {p["id"]: p for p in result["ports"]}
+        self.assertTrue(ports["GE0/0/4"]["explicit_access"])
+        self.assertFalse(ports["GE0/0/6"]["explicit_access"])
+        self.assertEqual(ports["XGE0/0/1"]["mode"], "trunk")
+        self.assertFalse(ports["XGE0/0/1"]["explicit_access"])
+        result = parse("cisco", {"switchport": "Port: gi1\nPort Mode: trunk\nAccess Mode VLAN: 10"})
+        self.assertIsNone(result["ports"][0]["vlan"])
+
     def test_read_only(self):
         for extra in ("channel-group 1 mode active", "switchport trunk native vlan 100",
                       "switchport access vlan invalid", "switchport mode trunk", "switchport voice vlan 50",

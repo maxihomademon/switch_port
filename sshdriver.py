@@ -1,5 +1,8 @@
 """One strict SSH connection per poll or change. No automatic retries or rollback."""
 import re
+import time
+
+import paramiko
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -58,37 +61,78 @@ def negotiation_error(device, exc):
 
 
 class _Huawei(HuaweiSSH):
+    """Use the initial VRP prompt; never agree to a configuration change on login."""
+
     def special_login_handler(self, delay_factor=1.0):
-        # Netmiko 4.8's default handler can answer Y to prompts that save
-        # configuration. An interactive login needs an operator, even for polls.
+        self.ansi_escape_codes = True
+        prompt = r"^[ \t]*<[^<>\r\n]+>[ \t]*\r?$"
+        choice = r"(?:\[|\()\s*y\s*/\s*n\s*(?:\]|\))"
+        new_password = r"(?:enter|input|confirm|repeat)\s+(?:the |your )?(?:new |old |current )?password\s*:"
+        enter = r"press\s+(?:the\s+)?(?:<enter>|enter|return)\s+(?:key\s+)?to continue"
         try:
-            text = self.read_until_pattern(
-                pattern=r"(?:^<[^<>\r\n]+>[ \t]*$|Change now|Please choose|\[y/n\])",
-                re_flags=re.M | re.I,
-                read_timeout=12,
-            )
-            if not re.search(r"^<[^<>\r\n]+>[ \t]*$", text, re.M):
-                raise DriverError("Huawei требует подтверждения при входе. Проверьте вход вручную по SSH.")
+            declined = pressed = False
+            for _ in range(3):
+                text = self.read_until_pattern(
+                    pattern=rf"(?:{prompt}|{choice}|{new_password}|{enter})",
+                    re_flags=re.M | re.I, read_timeout=20,
+                )
+                match = re.search(prompt, text, re.M)
+                if match:
+                    self.base_prompt = match[0].strip()[1:-1]
+                    return
+                if re.search(new_password, text, re.I):
+                    raise AuthError("Huawei требует смены или повторного ввода пароля. Проверьте вход вручную.")
+                if not pressed and re.search(enter, text, re.I):
+                    self.write_channel(self.RETURN)
+                    pressed = True
+                    continue
+                optional = re.search(r"password[^\r\n]{0,180}?change now\s*\?", text, re.I)
+                if (not declined and optional and re.search(choice, text, re.I)
+                        and not re.search(r"configuration|\bsave\b", text, re.I)):
+                    self.write_channel("N" + self.RETURN)
+                    declined = True
+                    continue
+                raise DriverError("Huawei ожидает интерактивного подтверждения при входе. Проверьте вход вручную по SSH.")
+            raise DriverError("Huawei повторяет запрос при входе. Проверьте вход вручную по SSH.")
+        except ReadTimeout:
+            self.paramiko_cleanup()
+            raise DriverError("Huawei принял вход, но не прислал приглашение <имя> за 20 с. Проверьте запросы после входа.") from None
         except Exception:
             self.paramiko_cleanup()
             raise
 
+    def _try_session_preparation(self, force_data=True):
+        # BaseConnection normally writes a blank line and rediscovers the prompt.
+        # We have already consumed the first prompt and know its exact value.
+        super()._try_session_preparation(force_data=False)
 
-# Collect the MAC table last so changes are checked against recent data.
+    def session_preparation(self):
+        try:
+            # VRP can suppress the command echo. Wait for the prompt only.
+            self.send_command("screen-length 0 temporary", cmd_verify=False,
+                              expect_string=_exec_prompt(self, "huawei"), read_timeout=15)
+        except ReadTimeout:
+            raise DriverError("Huawei открыл CLI, но нет ответа после «screen-length 0 temporary». Проверьте права VTY.") from None
+        except (OSError, EOFError):
+            raise DriverError("Huawei закрыл CLI во время подготовки терминала. Проверьте доступ VTY.") from None
+
+
 _READ = {
     "cisco": {
+        "status": "show interfaces status",
+        "mac": "show mac address-table",
         "vlan": "show vlan",
         "lldp": "show lldp neighbors",
-        "status": "show interfaces status",
+        "switchport": "show interfaces switchport",
         "config": "show running-config",
-        "mac": "show mac address-table",
     },
     "huawei": {
+        "status": "display interface brief",
+        "mac": "display mac-address",
         "vlan": "display vlan",
         "lldp": "display lldp neighbor brief",
-        "status": "display interface brief",
+        "switchport": "display port vlan",
         "config": "display current-configuration",
-        "mac": "display mac-address",
     },
 }
 
@@ -116,7 +160,7 @@ def _connect(device):
             alt_host_keys=True, alt_key_file=str(hosts),
             allow_agent=False, use_keys=False,
             disabled_algorithms=disabled_algorithms(vendor, device.get("legacy", False)),
-            conn_timeout=8, auth_timeout=12, banner_timeout=12,
+            conn_timeout=15, auth_timeout=20, banner_timeout=20,
         )
     except DriverError:
         raise
@@ -129,7 +173,23 @@ def _connect(device):
             raise DriverError(negotiation_error(device, exc)) from None
         if "known_hosts" in text or "host key for" in text or "hostkey" in text:
             raise DriverError("SSH не подтвердил ключ устройства. Сверьте его с known_hosts.") from None
-        raise DriverError("Не удалось открыть сеанс SSH. Проверьте адрес, порт и доступность устройства.") from None
+        cause = exc
+        for _ in range(5):
+            if not (cause.__cause__ or cause.__context__):
+                break
+            cause = cause.__cause__ or cause.__context__
+        if isinstance(cause, paramiko.ssh_exception.NoValidConnectionsError):
+            raise DriverError("Не удалось подключиться к TCP-порту SSH. Проверьте адрес, порт и службу SSH.") from None
+        if isinstance(exc, ReadTimeout):
+            raise DriverError("SSH подключён, но истекло время ожидания приглашения CLI. Проверьте вход вручную.") from None
+        if isinstance(exc, (paramiko.ChannelException, EOFError)) or "channel" in text or "pty" in text:
+            raise DriverError("SSH-канал закрыт при запросе терминала. Проверьте доступ к CLI и свободные линии VTY.") from None
+        if "banner" in text:
+            raise DriverError("Не получено приветствие сервера SSH. Проверьте службу и порт.") from None
+        if "tcp connection" in text or "timed out" in text:
+            raise DriverError("Нет ответа на подключение к TCP-порту SSH. Проверьте доступ из Docker.") from None
+        kind = re.sub(r"[^a-zA-Z0-9_]", "", type(exc).__name__)[:50]
+        raise DriverError(f"Ошибка при открытии SSH-сеанса ({kind}). Проверьте вход вручную с тем же логином.") from None
 
 
 @contextmanager
@@ -148,34 +208,118 @@ def _session(device):
 
 
 def _exec_prompt(connection, vendor):
-    base = re.escape(connection.base_prompt)
-    return rf"(?m)^{base}[>#]\s*$" if vendor == "cisco" else rf"(?m)^<{base}>\s*$"
+    base = re.escape(connection.base_prompt.strip())
+    ending = rf"{base}[>#]" if vendor == "cisco" else rf"<{base}>"
+    return rf"(?m)^[ \t]*{ending}[ \t]*\r?$"
 
 
-def _read(connection, vendor):
-    outputs = {}
-    command = "SSH"
+# Only advance known page separators in the fixed set of read-only commands.
+_PAGE = re.compile(
+    r"(?im)^[ \t]*(?:-{2,}[ \t]*more[ \t]*-{2,}|"
+    r"more\s*:\s*<space>\s*,\s*quit\s*:\s*q(?:\s+or\s+ctrl\+z)?"
+    r"(?:\s*,\s*one line\s*:\s*<(?:return|enter)>)?)"
+    r"[ \t\r\n\x08]*\Z"
+)
+_QUESTION = re.compile(r"(?i)[\[(]\s*y\s*/\s*n\s*[\])][ \t:?.]*\Z")
+
+
+def _read_table(connection, vendor, command):
+    """Read up to a complete CLI prompt. Never use a partial table as a configuration."""
+    if command not in _READ[vendor].values():
+        raise DriverError("Команда не входит в список команд просмотра.")
+    prompt = re.compile(_exec_prompt(connection, vendor))
+    limit = connection.read_timeout_override or (90 if command == _READ[vendor]["config"] else 60)
+    start = last = time.monotonic()
+    pages, page, total = [], "", 0
+    connection.write_channel(connection.normalize_cmd(command))
+    while time.monotonic() - start < limit:
+        chunk = connection.read_channel()
+        if not chunk:
+            if time.monotonic() - last >= 15:
+                break
+            time.sleep(.025)
+            continue
+        last = time.monotonic()
+        total += len(chunk)
+        if total > 8_000_000 or len(pages) >= 500:
+            raise DriverError(f"Превышен лимит вывода «{command}».")
+        if pages and not page:
+            chunk = chunk.lstrip("\x08 \t\r\n")
+        page += chunk
+        tail = page[-1024:]
+        end = prompt.search(tail)
+        if end and not tail[end.end():].strip():
+            pages.append(page[:len(page) - len(tail) + end.start()])
+            text = "\n".join(pages).replace("\x08", "")
+            return connection.strip_command(command, text)
+        more = _PAGE.search(tail)
+        if more:
+            pages.append(page[:len(page) - len(tail) + more.start()])
+            page = ""
+            connection.write_channel(" ")
+        elif _QUESTION.search(tail):
+            raise DriverError(f"«{command}» требует подтверждения. Панель не отвечает на такие запросы.")
+    raise DriverError(f"Нет полного ответа на «{command}». Проверьте приглашение CLI, права и постраничный вывод.")
+
+
+def _read(connection, vendor, *, strict=False, diagnostics=None, read_only=False):
+    outputs, warnings = {}, []
+    # S300 session preparation can leave the prompt after the "terminal datadump" echo.
     try:
-        prompt = _exec_prompt(connection, vendor)
-        for key, command in _READ[vendor].items():
-            text = connection.send_command(command, expect_string=prompt, read_timeout=30)
-            outputs[key] = "" if _ERROR.search(text) else text
-    except ReadTimeout:
-        raise DriverError(f"Нет полного ответа на «{command}». Проверьте права и постраничный вывод.") from None
+        connection.clear_buffer(delay_factor=1)
     except Exception:
-        raise DriverError(f"Ошибка SSH при чтении «{command}».") from None
+        raise DriverError("CLI закрылся до начала опроса. Проверьте права на интерактивный вход.") from None
+    # Poll the operational tables first. Recheck the MAC last before any write.
+    order = ("status", "vlan", "lldp", "switchport", "config", "mac") if strict else tuple(_READ[vendor])
+    skipped = False
+    for key in order:
+        command = _READ[vendor][key]
+        if key == "config" and read_only and outputs.get("switchport"):
+            # Avoid requesting sensitive running configuration on read-only deployments
+            # when the switchport table covers all listed interfaces.
+            partial = switchparse.parse(vendor, outputs)
+            listed = [p for p in partial["ports"] if p["status"] != "unknown"]
+            if listed and all(p["mode"] != "unknown" and p["vlan"] for p in listed):
+                skipped = True
+                if diagnostics:
+                    diagnostics(command, "пропущена, данные портов получены в режиме чтения")
+                continue
+        try:
+            text = _read_table(connection, vendor, command)
+        except Exception as exc:
+            detail = str(exc) if isinstance(exc, DriverError) else f"Сеанс прерван при чтении «{command}»."
+            if diagnostics:
+                diagnostics(command, detail)
+            # Do not send further commands into an unknown prompt or pager.
+            with suppress(Exception):
+                connection.paramiko_cleanup()
+            if strict:
+                raise DriverError(detail) from None
+            warnings.append(detail + " Показаны доступные данные. Смена VLAN заблокирована.")
+            break
+        rejected = bool(_ERROR.search(text))
+        outputs[key] = "" if rejected else text
+        if diagnostics:
+            diagnostics(command, "команда отклонена" if rejected else f"строк: {len(text.splitlines())}")
+        if rejected and key != "switchport":
+            warnings.append(f"Коммутатор отклонил «{command}». Проверьте доступность команды и права.")
     try:
         snapshot = switchparse.parse(vendor, outputs)
     except Exception:
         raise DriverError("Не удалось разобрать ответ коммутатора. Проверьте формат команд просмотра.") from None
     if not snapshot.get("ports"):
-        raise DriverError("Не получен список портов. Проверьте права на чтение и тип коммутатора.")
+        raise DriverError(warnings[0] if warnings else "Не получен список портов. Проверьте права на чтение и тип коммутатора.")
+    if skipped:
+        snapshot["warnings"] = [s for s in snapshot["warnings"] if s != switchparse.CONFIG_WARNING]
+    snapshot["warnings"] = warnings + snapshot["warnings"]
     return snapshot
 
 
-def collect(device: dict) -> dict:
+def collect(device: dict, diagnostics=None) -> dict:
     with _session(device) as connection:
-        return _read(connection, device["vendor"])
+        if diagnostics:
+            diagnostics("SSH", "вход выполнен, CLI готов")
+        return _read(connection, device["vendor"], diagnostics=diagnostics, read_only=not device.get("writable"))
 
 
 def commands(device: dict, port_id: str, vlan: int) -> list[str]:
@@ -214,11 +358,11 @@ def _select(connection, vendor, port_id, plan):
         config_prompt = rf"(?im)^{base}\(config\)#\s*$"
         prompt = rf"(?im)^{base}\(config-if\)#\s*$"
     else:
-        config_prompt = rf"(?im)^\[{base}\]\s*$"
-        prompt = rf"(?im)^\[{base}-(?:GigabitEthernet|GE){re.escape(port_id[2:])}\]\s*$"
+        config_prompt = rf"(?im)^[ \t]*\[{base}\]\s*$"
+        prompt = rf"(?im)^[ \t]*\[{base}-(?:GigabitEthernet|GE){re.escape(port_id[2:])}\]\s*$"
     try:
         for cmd, expected in ((plan[0], config_prompt), (plan[1], prompt)):
-            text = connection.send_command(cmd, expect_string=expected, strip_prompt=False)
+            text = connection.send_command(cmd, expect_string=expected, strip_prompt=False, cmd_verify=vendor == "cisco")
             if _ERROR.search(text) or not re.search(expected, text):
                 raise ValueError
         return prompt
@@ -253,7 +397,7 @@ def change(device: dict, port_id: str, vlan: int, validate: Callable[[dict], Non
     plan = commands(device, port_id, vlan)
     vendor = device["vendor"]
     with _session(device) as connection:
-        before = _read(connection, vendor)
+        before = _read(connection, vendor, strict=True)
         validate(before)  # Caller enforces authorization, port policy, MAC and expected old VLAN.
         port = _access_port(before, port_id)
         if (not port or port.get("status") != "up" or not port.get("vlan")
@@ -262,11 +406,11 @@ def change(device: dict, port_id: str, vlan: int, validate: Callable[[dict], Non
             raise DriverError("Не подтверждены активный access-порт и целевой VLAN. Обновите данные.")
         prompt = _select(connection, vendor, port_id, plan)
         try:
-            text = connection.send_command(plan[2], expect_string=prompt, strip_prompt=False)
-            connection.send_command(plan[3], expect_string=_exec_prompt(connection, vendor))
+            text = connection.send_command(plan[2], expect_string=prompt, strip_prompt=False, cmd_verify=vendor == "cisco")
+            connection.send_command(plan[3], expect_string=_exec_prompt(connection, vendor), cmd_verify=vendor == "cisco")
             if _ERROR.search(text):
                 raise ValueError
-            after = _read(connection, vendor)
+            after = _read(connection, vendor, strict=True)
             current = _access_port(after, port_id)
             if not current or current.get("vlan") != vlan:
                 raise ValueError
